@@ -1,7 +1,7 @@
 {
   "id": "peerflix-es",
   "name": "Peerflix ES",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "apiVersion": 11,
   "entry": "plugin.js",
   "icon": "icon.png",
