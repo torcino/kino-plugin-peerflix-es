@@ -1,0 +1,217 @@
+// node --test test/plugin.test.mjs
+// Offline: a fake Peerflix and a stub of the `kino` object. Checks what the plugin hands to Torcino and how it asks Peerflix.
+import { test, beforeEach } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { validateManifest } from "../sdk/contract.mjs";
+
+const calls = [];
+let config = {};
+let respond = () => ({ streams: [] });
+const tmdbCalls = [];
+let tmdbImpl = async () => ({ results: [] });
+globalThis.kino = {
+  lang: "es",
+  config: { get: (k) => config[k] },
+  fetch: async (url) => { calls.push(url); const body = respond(url); return { ok: true, status: 200, json: () => body }; },
+  storage: { get: () => null, set() {}, keys: () => [], remove() {} },
+  tmdb: async (path, params) => { tmdbCalls.push({ path, params }); return tmdbImpl(path, params); }, meta: async () => null, rank: {},
+  error: (code, message, opts = {}) => Object.assign(new Error(message), { code, ...opts }),
+};
+const plugin = await import("../plugin.js");
+
+beforeEach(() => { calls.length = 0; tmdbCalls.length = 0; config = {}; respond = () => ({ streams: [] }); tmdbImpl = async () => ({ results: [] }); });
+
+const hash = (n) => String(n).padStart(40, "a");
+/** A Peerflix stream: `name` "Peerflix <flag> <quality>", `title` "<torrent>\n<file>\n  👤 seeds 💾 size 🌐 source". */
+const stream = (n, { q = "1080p", seeds = 50, size = "2.0 GB", fileIdx, sources, flag = "🇪🇸" } = {}) => ({
+  name: `Peerflix ${flag} ${q}`,
+  title: `Movie.${q}.x265-GRP\nMovie.${q}.mkv\n  👤 ${seeds} 💾 ${size} 🌐 Peerflix`,
+  infoHash: hash(n),
+  ...(fileIdx !== undefined ? { fileIdx } : {}),
+  ...(sources ? { sources } : {}),
+  behaviorHints: { filename: `Movie.${q}.mkv` },
+});
+
+const manifest = JSON.parse(readFileSync(new URL("../kino-plugin.json", import.meta.url), "utf8"));
+
+test("the manifest is valid for Kino, names Torcino and its release APK, and asks for no debrid", () => {
+  const out = validateManifest(readFileSync(new URL("../kino-plugin.json", import.meta.url), "utf8"));
+  assert.ok(!out.errors?.length, JSON.stringify(out.errors));
+  assert.deepEqual(manifest.hosts, ["addon.peerflix.mov"]);
+  assert.equal(manifest.externalResolver.package, "com.kino.torcino");
+  assert.match(manifest.externalResolver.apk.url, /^https:\/\/github\.com\/torcino\/torcino\/releases\/download\/v[\d.]+\/torcino-[\d.]+-universal\.apk$/);
+  assert.match(manifest.externalResolver.apk.sha256, /^[0-9a-f]{64}$/);
+  assert.ok(!manifest.settings.some((s) => /debrid/i.test(s.key)));
+});
+
+test("Peerflix is asked with no options in the path: its streams for the title", async () => {
+  respond = () => ({ streams: [stream(1)] });
+  await plugin.resolve("ep:tt0903747:1:1");
+  assert.equal(calls[0], "https://addon.peerflix.mov/stream/series/tt0903747:1:1.json");
+});
+
+test("Spanish audio comes first, even with fewer seeders; the flag shows in the label", async () => {
+  respond = () => ({ streams: [stream(1, { seeds: 500, flag: "🇬🇧" }), stream(2, { seeds: 5 })] });
+  const a = await plugin.resolve("ep:tt1:1:1");
+  assert.match(a.external.ref, new RegExp("btih:" + hash(2)));
+  assert.match(a.label, /ES/);
+  assert.deepEqual(a.alternatives.map((x) => x.ref), ["torcino:" + hash(1) + ":-"]);
+});
+
+test("'Solo español' leaves out what has no Spanish audio", async () => {
+  config = { language: "es" };
+  respond = () => ({ streams: [stream(1, { seeds: 500, flag: "🇬🇧" }), stream(2, { seeds: 5 })] });
+  const a = await plugin.resolve("ep:tt1:1:1");
+  assert.match(a.external.ref, new RegExp("btih:" + hash(2)));
+  assert.equal(a.alternatives, undefined);
+  respond = () => ({ streams: [stream(1, { flag: "🇬🇧" })] });
+  await assert.rejects(() => plugin.resolve("ep:tt1:1:1"), (e) => e.code === "not_found");
+});
+
+test("by default Spanish and English come, other languages do not; 'Todos' brings everything", async () => {
+  respond = () => ({ streams: [stream(1, { seeds: 500, flag: "🇬🇧" }), stream(2, { seeds: 5 }), stream(3, { seeds: 900, flag: "🇫🇷" }), stream(4, { seeds: 1, flag: "" })] });
+  const a = await plugin.resolve("ep:tt1:1:1");
+  assert.match(a.external.ref, new RegExp("btih:" + hash(2)));
+  assert.deepEqual(a.alternatives.map((x) => x.ref), ["torcino:" + hash(1) + ":-", "torcino:" + hash(4) + ":-"]);
+  config = { language: "all" };
+  assert.equal((await plugin.resolve("ep:tt1:1:1")).alternatives.length, 3);
+});
+
+test("Latin American flags and 'latino' in the title count as Spanish", async () => {
+  config = { language: "es" };
+  const latino = { ...stream(3, { flag: "🇲🇽" }) };
+  const byText = { ...stream(4, { flag: "" }), title: "Pelicula Latino 1080p\nf.mkv\n  👤 9 💾 1 GB 🌐 Peerflix" };
+  respond = () => ({ streams: [latino, byText] });
+  const a = await plugin.resolve("ep:tt1:1:1");
+  assert.equal(a.alternatives.length, 1);
+});
+
+test("for Torcino: most seeders within 1080p and 8 GB, not the biggest 4K", async () => {
+  respond = () => ({ streams: [
+    stream(1, { q: "4k", seeds: 900, size: "55 GB" }),
+    stream(2, { q: "1080p", seeds: 40, size: "2.5 GB" }),
+    stream(3, { q: "1080p", seeds: 300, size: "1.4 GB" }),
+    stream(4, { q: "720p", seeds: 100, size: "0.9 GB" }),
+    stream(5, { q: "1080p", seeds: 700, size: "30 GB" }),
+  ] });
+  const a = await plugin.resolve("ep:tt1:1:1");
+  assert.match(a.external.ref, new RegExp("btih:" + hash(3)));
+  assert.equal(a.external.resolver, "com.kino.torcino");
+  assert.deepEqual(a.alternatives.map((x) => x.ref), ["torcino:" + hash(4) + ":-", "torcino:" + hash(2) + ":-"]);
+});
+
+test("the limits come from the settings", async () => {
+  config = { torcinoMaxQuality: "4k", torcinoMaxSize: "0" };
+  respond = () => ({ streams: [stream(1, { q: "4k", seeds: 900, size: "55 GB" }), stream(2, { seeds: 10 })] });
+  assert.match((await plugin.resolve("ep:tt1:1:1")).external.ref, new RegExp("btih:" + hash(1)));
+});
+
+test("when nothing fits the limits the smallest torrent is offered, not an error", async () => {
+  respond = () => ({ streams: [stream(1, { q: "4k", size: "60 GB" }), stream(2, { q: "4k", size: "20 GB" })] });
+  assert.match((await plugin.resolve("ep:tt1:1:1")).external.ref, new RegExp("btih:" + hash(2)));
+});
+
+test("file index 0 of a pack is kept (so=0); no index from Peerflix means no so=", async () => {
+  respond = () => ({ streams: [stream(1, { fileIdx: 0, seeds: 99 })] });
+  assert.match((await plugin.resolve("ep:tt1:1:1")).external.ref, /&so=0(&|$)/);
+  respond = () => ({ streams: [stream(1, { seeds: 99 })] });
+  assert.doesNotMatch((await plugin.resolve("ep:tt1:1:1")).external.ref, /&so=/);
+  respond = () => ({ streams: [stream(1, { fileIdx: 7, seeds: 99 })] });
+  assert.match((await plugin.resolve("ep:tt1:1:1")).external.ref, /&so=7(&|$)/);
+});
+
+test("trackers come from the stream's sources, a dead default is not used, and the ref stays under 2048", async () => {
+  const sources = ["dht:" + hash(1), ...Array.from({ length: 40 }, (_, i) => "tracker:udp://t" + i + ".example.org:6969/announce")];
+  respond = () => ({ streams: [stream(1, { sources })] });
+  const ref = (await plugin.resolve("ep:tt1:1:1")).external.ref;
+  assert.match(ref, /t0\.example\.org/);
+  assert.ok(ref.length <= 1900, "ref is " + ref.length);
+  respond = () => ({ streams: [stream(1)] });
+  assert.doesNotMatch((await plugin.resolve("ep:tt1:1:1")).external.ref, /rarbg/);
+});
+
+test("a copy from the menu (torcino:<hash>:<idx>) becomes a magnet for Torcino", async () => {
+  const a = await plugin.resolve("torcino:" + hash(9) + ":3");
+  assert.match(a.external.ref, new RegExp("^magnet:\\?xt=urn:btih:" + hash(9) + "&so=3&"));
+  const b = await plugin.resolve("torcino:" + hash(9) + ":-");
+  assert.doesNotMatch(b.external.ref, /&so=/);
+  await assert.rejects(() => plugin.resolve("torcino:nothex:0"), /invalid torcino ref/);
+});
+
+test("no streams at all is a not_found with a readable message", async () => {
+  respond = () => ({ streams: [] });
+  await assert.rejects(() => plugin.resolve("ep:tt1:1:1"), (e) => e.code === "not_found" && e.userMessage === "No se encontraron fuentes para este título.");
+});
+
+// ---- home and browse ----
+
+const GENRES = ["peliculas", "series", "anime", "infantil", "documentales", "deportes", "noticias", "musica", "entretenimiento", "otros"];
+const titles = (n, withPoster = true) => Array.from({ length: n }, (_, i) => ({ id: 1000 + i, title: "T" + i, name: "T" + i, release_date: "2024-01-01", ...(withPoster ? { poster_path: "/p" + i + ".jpg" } : {}) }));
+
+test("home has many rows, each with a genre Kino knows, a ref to browse and at most 20 titles", async () => {
+  tmdbImpl = async () => ({ results: titles(40), page: 1, total_pages: 5 });
+  const rows = await plugin.home();
+  assert.ok(rows.length >= 10 && rows.length <= 20, "rows: " + rows.length);
+  assert.equal(new Set(rows.map((r) => r.id)).size, rows.length);
+  for (const r of rows) {
+    assert.ok(GENRES.includes(r.genre), r.id + " genre " + r.genre);
+    assert.ok(r.ref && r.title && r.items.length > 0 && r.items.length <= 20, r.id);
+    assert.ok(r.items.every((i) => i.poster && i.ref && i.kind));
+  }
+  assert.ok(rows.some((r) => r.genre === "series") && rows.some((r) => r.genre === "infantil") && rows.some((r) => r.genre === "documentales"));
+  assert.ok(tmdbCalls.length <= 20, "one TMDB call per row, within Kino's 20 per 10 s: " + tmdbCalls.length);
+});
+
+test("the genre rows are discover lists with some votes behind them", async () => {
+  tmdbImpl = async () => ({ results: titles(5) });
+  await plugin.home();
+  const action = tmdbCalls.find((c) => c.params?.with_genres === 28);
+  assert.equal(action.path, "/discover/movie");
+  assert.equal(action.params["vote_count.gte"], 200);
+});
+
+test("a row that fails or has no posters is left out, the others are still shown", async () => {
+  tmdbImpl = async (path) => {
+    if (path === "/movie/upcoming") throw new Error("boom");
+    if (path === "/movie/top_rated") return { results: titles(5, false) };
+    return { results: titles(5) };
+  };
+  const rows = await plugin.home();
+  assert.ok(!rows.some((r) => r.id === "upcoming" || r.id === "top-movies"));
+  assert.ok(rows.length >= 10);
+});
+
+test("when no row can be loaded the person gets a readable error", async () => {
+  tmdbImpl = async () => { throw new Error("down"); };
+  await assert.rejects(() => plugin.home(), (e) => e.code === "unavailable" && e.userMessage === "El servicio no está disponible en este momento.");
+});
+
+test("rows are named in the person's language", async () => {
+  tmdbImpl = async () => ({ results: titles(3) });
+  globalThis.kino.lang = "en";
+  try { assert.equal((await plugin.home())[0].title, "Trending movies"); } finally { globalThis.kino.lang = "es"; }
+});
+
+test("every home row's ref opens its own list in Ver más, page after page", async () => {
+  tmdbImpl = async (path, params) => ({ results: titles(30), page: params.page, total_pages: 3 });
+  const rows = await plugin.home();
+  for (const row of rows) {
+    tmdbCalls.length = 0;
+    const first = await plugin.browse(row.ref, null);
+    assert.ok(first.items.length > 0, row.ref);
+    assert.equal(first.next, "2", row.ref);
+    assert.equal(tmdbCalls[0].path, HOME_PATHS[row.id], row.ref + " -> " + tmdbCalls[0].path);
+    const last = await plugin.browse(row.ref, "3");
+    assert.equal(last.next, undefined);
+  }
+  assert.deepEqual(await plugin.browse("nonsense", null), { items: [] });
+  assert.deepEqual(await plugin.browse("list:movie:../account", null), { items: [] });
+});
+
+const HOME_PATHS = {
+  "trending-movies": "/trending/movie/week", "now-playing": "/movie/now_playing", upcoming: "/movie/upcoming", "top-movies": "/movie/top_rated",
+  "trending-series": "/trending/tv/week", "on-the-air": "/tv/on_the_air", "top-series": "/tv/top_rated",
+  "g-action": "/discover/movie", "g-comedy": "/discover/movie", "g-scifi": "/discover/movie", "g-horror": "/discover/movie",
+  "g-drama": "/discover/movie", kids: "/discover/movie", docs: "/discover/movie",
+};
